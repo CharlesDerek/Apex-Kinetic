@@ -33,6 +33,26 @@ pub async fn forward_one<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// The receiver acknowledges each framed packet after accepting it. This is
+/// stronger than a successful TLS socket write, which may only reach a buffer.
+pub async fn forward_one_with_ack<W: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    session: &mut Session,
+    sink: &mut W,
+) -> std::result::Result<(), ForwardError> {
+    forward_one(session, sink).await?;
+    let mut ack = [0u8; 1];
+    timeout(Duration::from_secs(2), sink.read_exact(&mut ack))
+        .await
+        .map_err(|_| ForwardError::Downstream(anyhow::anyhow!("downstream_ack_timeout")))?
+        .map_err(|_| ForwardError::Downstream(anyhow::anyhow!("downstream_ack_failed")))?;
+    if ack[0] != 0x06 {
+        return Err(ForwardError::Downstream(anyhow::anyhow!(
+            "downstream_bad_ack"
+        )));
+    }
+    Ok(())
+}
+
 impl Session {
     pub async fn connect(url: &str) -> Result<Self> {
         let (host, port, path) = parse_url(url)?;

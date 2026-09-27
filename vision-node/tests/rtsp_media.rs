@@ -1,5 +1,7 @@
 use apex_kinetic_vision_node::health::{HealthReporter, HealthStatus};
-use apex_kinetic_vision_node::rtsp_media::{forward_one, ForwardError, Session};
+use apex_kinetic_vision_node::rtsp_media::{
+    forward_one, forward_one_with_ack, ForwardError, Session,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -46,6 +48,38 @@ async fn fixture_media_reaches_bounded_downstream_sink() {
     let mut forwarded = vec![0; packet.len()];
     downstream.read_exact(&mut forwarded).await.unwrap();
     assert_eq!(forwarded, packet);
+}
+
+#[tokio::test]
+async fn readiness_requires_receiver_acknowledgment() {
+    let mut packet = vec![b'$', 0, 0, 12];
+    packet.extend_from_slice(&[0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let url = camera_fixture(packet.clone()).await;
+    let mut session = Session::connect(&url).await.unwrap();
+    let (mut sender, mut receiver) = tokio::io::duplex(128);
+    let response = tokio::spawn(async move {
+        let mut forwarded = vec![0; packet.len()];
+        receiver.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(forwarded, packet);
+        receiver.write_all(&[0x06]).await.unwrap();
+    });
+    assert!(forward_one_with_ack(&mut session, &mut sender)
+        .await
+        .is_ok());
+    response.await.unwrap();
+
+    let url = camera_fixture(vec![b'$', 0, 0, 12, 0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).await;
+    let mut session = Session::connect(&url).await.unwrap();
+    let (mut sender, mut receiver) = tokio::io::duplex(128);
+    tokio::spawn(async move {
+        let mut forwarded = [0; 16];
+        receiver.read_exact(&mut forwarded).await.unwrap();
+        receiver.write_all(&[0x15]).await.unwrap();
+    });
+    assert!(matches!(
+        forward_one_with_ack(&mut session, &mut sender).await,
+        Err(ForwardError::Downstream(_))
+    ));
 }
 
 #[tokio::test]

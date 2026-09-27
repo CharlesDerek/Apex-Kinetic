@@ -12,6 +12,7 @@ use tokio_rustls::{
 };
 
 pub mod health;
+pub mod receiver;
 pub mod rtsp_control;
 pub mod rtsp_media;
 use health::{HealthReporter, KafkaHealthPublisher, DEFAULT_HEALTH_STATE_PATH};
@@ -146,7 +147,7 @@ async fn bridge_rtsp_to_nvr_with_health(
         let mut last_health = tokio::time::Instant::now();
         let mut observed_media = false;
         loop {
-            match rtsp_media::forward_one(&mut session, &mut tls_stream).await {
+            match rtsp_media::forward_one_with_ack(&mut session, &mut tls_stream).await {
                 Ok(()) => {}
                 Err(rtsp_media::ForwardError::Camera(error)) => {
                     if let Some((publisher, reporter)) = health.as_mut() {

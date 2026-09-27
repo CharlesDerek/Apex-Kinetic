@@ -57,6 +57,21 @@ must understand the interleaved RTP packet framing. The local fixture tests
 exercise a synthetic RTSP server and downstream packet sink; no physical
 camera or NVR has been validated.
 
+An opt-in mTLS packet receiver is available with `vision-node --receiver`.
+Set `VISION_RECEIVER_BIND`, `MTLS_SERVER_CERT_PATH`, `MTLS_SERVER_KEY_PATH`,
+`MTLS_CLIENT_CA_PATH`, and `VISION_RECEIVER_OUTPUT` before starting it. It
+requires a client certificate signed by the configured CA, validates each
+interleaved RTP frame, bounds packet size and idle time, and archives the
+framed stream. It acknowledges each accepted packet, and the worker requires
+that acknowledgment before marking downstream media flow healthy. Set the
+vision worker's `NVR_TARGET_HOST` and `NVR_TARGET_PORT`
+to this receiver, with the matching CA and client certificate. The archive is
+a real downstream transport fixture. `VISION_RECEIVER_MAX_BYTES` caps the
+archive (1 GiB by default); a full archive rejects new packets. It is not an
+RTSP playback server or an
+NVR decoder. Camera and NVR hardware validation remains outstanding.
+On Unix, the archive must be owner-only because it contains raw media.
+
 ## CI/CD and Infrastructure Tests
 
 The repository now includes a GitHub Actions pipeline in `.github/workflows/ci.yml` with three gates:

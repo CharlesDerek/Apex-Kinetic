@@ -123,3 +123,13 @@ The next deployment work should turn the current modeled runtime into an end-to-
 ---
 
 ![Endpoint Application Showcase](./docs/assets/1dfe2298-0b7f-4b47-8931-e2a6a51b0a1a.jpg)
+
+### Safe safety-controller replay
+
+`cargo run --manifest-path data-plane/Cargo.toml --example safety_replay`
+emits versioned synthetic NDJSON from the actual pure safety model, with assertions
+for command reordering, obstacle interlock, watchdog expiry, and generation fencing.
+It constructs no drivers and performs no actuation. Within a generation, command
+observation times must follow a shared monotonic clock: older commands and changed
+commands at an already used timestamp are rejected; identical retries are allowed.
+This model does not establish hardware safety certification or authenticate senders.

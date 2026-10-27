@@ -45,6 +45,9 @@ impl SafetyController {
         true
     }
 
+    /// Accept commands ordered by a controller's monotonic observation clock.
+    /// Identical retries are idempotent; conflicting timestamps and reordered
+    /// commands cannot replace a newer decision. A new generation resets order.
     pub fn command(
         &mut self,
         generation: u64,
@@ -54,6 +57,13 @@ impl SafetyController {
     ) -> Result<(), StopReason> {
         if generation != self.generation || generation == 0 {
             return Err(StopReason::StaleGeneration);
+        }
+        if let Some((previous_left, previous_right, previous_ms)) = self.command {
+            if observed_ms < previous_ms
+                || (observed_ms == previous_ms && (left, right) != (previous_left, previous_right))
+            {
+                return Err(StopReason::StaleCommand);
+            }
         }
         self.command = Some((left, right, observed_ms));
         Ok(())
@@ -148,5 +158,55 @@ mod tests {
             Some(StopReason::NoCommand)
         );
         assert!(!controller.advance_generation(2));
+    }
+    #[test]
+    fn delayed_motion_cannot_replace_a_newer_stop() {
+        let mut controller = SafetyController::new(500, 11000, 300);
+        controller.advance_generation(1);
+        controller.command(1, 0, 0, 200).unwrap();
+        assert_eq!(
+            controller.command(1, 80, 80, 100),
+            Err(StopReason::StaleCommand)
+        );
+        assert_eq!(
+            controller.decide(250, true, Some(12000), Some(500)),
+            MotorDecision {
+                left: 0,
+                right: 0,
+                stop_reason: None
+            }
+        );
+    }
+
+    #[test]
+    fn same_timestamp_is_idempotent_only_for_identical_command() {
+        let mut controller = SafetyController::new(500, 11000, 300);
+        controller.advance_generation(1);
+        controller.command(1, 0, 0, 200).unwrap();
+        assert_eq!(controller.command(1, 0, 0, 200), Ok(()));
+        assert_eq!(
+            controller.command(1, 80, 80, 200),
+            Err(StopReason::StaleCommand)
+        );
+        assert_eq!(controller.decide(250, true, Some(12000), Some(500)).left, 0);
+        controller.command(1, 80, 80, 201).unwrap();
+        assert_eq!(
+            controller.decide(250, true, Some(12000), Some(500)).left,
+            80
+        );
+    }
+
+    #[test]
+    fn new_authority_resets_command_ordering() {
+        let mut controller = SafetyController::new(500, 11000, 300);
+        controller.advance_generation(1);
+        controller.command(1, 80, 80, 200).unwrap();
+        controller.advance_generation(2);
+        assert_eq!(
+            controller.command(1, 80, 80, 300),
+            Err(StopReason::StaleGeneration)
+        );
+        controller.command(2, 0, 0, 100).unwrap();
+        assert_eq!(controller.decide(100, true, Some(12000), Some(500)).left, 0);
     }
 }

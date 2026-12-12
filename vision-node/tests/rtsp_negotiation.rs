@@ -10,8 +10,10 @@ async fn fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let base = format!("rtsp://{address}");
-    let sdp = sdp.to_string();
-    let describe_headers = describe_headers.replace("{BASE}", &base);
+    let sdp = sdp.replace("{AUTHORITY}", &address.to_string());
+    let describe_headers = describe_headers
+        .replace("{BASE}", &base)
+        .replace("{AUTHORITY}", &address.to_string());
     let setup_headers = setup_headers.to_string();
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -105,4 +107,47 @@ async fn rejects_foreign_or_whitespace_control_uris() {
         assert_eq!(server.await.unwrap().len(), 1);
     }
     assert!(Session::connect("rtsp://camera.invalid/a b").await.is_err());
+}
+
+#[tokio::test]
+async fn rejects_userinfo_in_controls_and_response_bases_before_setup() {
+    for control in [
+        "rtsp://user:secret@{AUTHORITY}/video",
+        "rtsp://user@{AUTHORITY}/video",
+        "//user:secret@{AUTHORITY}/video",
+    ] {
+        let (url, server) = fixture(
+            &format!("m=video 0 RTP/AVP 96\na=control:{control}\n"),
+            "",
+            SETUP,
+        )
+        .await;
+        assert!(Session::connect(&url).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+    for header in ["Content-Base", "Content-Location"] {
+        let (url, server) = fixture(
+            "m=video 0 RTP/AVP 96\na=control:track\n",
+            &format!("{header}: rtsp://user:secret@{{AUTHORITY}}/camera/\r\n"),
+            SETUP,
+        )
+        .await;
+        assert!(Session::connect(&url).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn accepts_protocol_relative_controls_on_the_connected_authority() {
+    let (url, server) = fixture(
+        "m=video 0 RTP/AVP 96\na=control://{AUTHORITY}/camera/video\n",
+        "",
+        SETUP,
+    )
+    .await;
+    let _session = Session::connect(&url).await.unwrap();
+    let requests = server.await.unwrap();
+    let base = url.strip_suffix("/entry").unwrap();
+    assert!(requests[1].starts_with(&format!("SETUP {base}/camera/video RTSP/1.0\r\n")));
+    assert!(requests[2].starts_with(&format!("PLAY {base}/camera/video RTSP/1.0\r\n")));
 }

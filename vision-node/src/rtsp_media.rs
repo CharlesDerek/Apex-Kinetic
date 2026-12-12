@@ -62,7 +62,7 @@ impl Session {
     }
 
     async fn connect_inner(url: &str) -> Result<Self> {
-        let (host, port, path) = parse_url(url)?;
+        let (host, port, uri) = parse_url(url)?;
         let stream = timeout(
             Duration::from_secs(5),
             TcpStream::connect((host.as_str(), port)),
@@ -74,7 +74,6 @@ impl Session {
             stream,
             pending: Vec::new(),
         };
-        let uri = format!("rtsp://{host}:{port}{path}");
         let (describe, describe_headers) = session
             .request_with_headers(
                 "DESCRIBE",
@@ -352,25 +351,34 @@ fn control_uris(request_uri: &str, headers: &str, sdp: &str) -> Result<(String, 
 }
 
 fn parse_url(url: &str) -> Result<(String, u16, String)> {
-    let rest = url.strip_prefix("rtsp://").context("invalid_rtsp_url")?;
-    let (authority, path) = rest.split_once('/').context("rtsp_path_required")?;
-    if authority.contains('@') {
-        bail!("rtsp_credentials_unsupported");
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().context("invalid_rtsp_port")?),
-        None => (authority, 554),
-    };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        || path.is_empty()
-        || path
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         bail!("invalid_rtsp_url");
     }
-    Ok((host.to_string(), port, format!("/{path}")))
+    let parsed = Url::parse(url).context("invalid_rtsp_url")?;
+    if parsed.scheme() != "rtsp" || parsed.fragment().is_some() {
+        bail!("invalid_rtsp_url");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("rtsp_credentials_unsupported");
+    }
+    let host = match parsed.host().context("invalid_rtsp_host")? {
+        url::Host::Ipv6(address) => address.to_string(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Domain(host)
+            if !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') =>
+        {
+            host.to_string()
+        }
+        _ => bail!("invalid_rtsp_host"),
+    };
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        bail!("rtsp_path_required");
+    }
+    Ok((host, parsed.port().unwrap_or(554), parsed.to_string()))
 }

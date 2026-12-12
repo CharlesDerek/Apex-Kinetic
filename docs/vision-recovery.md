@@ -56,3 +56,9 @@ and exercise aggregate descriptions, media selection, base/location resolution,
 case-insensitive session IDs, conflicting framing fields, channel mismatches,
 and unsupported control origins. All four fail against the prior client and
 pass with the corrected negotiation. Physical cameras remain unverified.
+
+Camera source authorities now use the same URL parser as SDP controls. IPv6
+literals connect without brackets at the socket layer while retaining brackets
+in DESCRIBE, SETUP and PLAY request URIs. Source fragments are rejected before
+opening a connection. A real IPv6 loopback handshake regression fails against
+the former first-colon authority parser and passes with the corrected parser.

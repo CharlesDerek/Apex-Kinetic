@@ -7,7 +7,16 @@ async fn fixture(
     describe_headers: &str,
     setup_headers: &str,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture_on("127.0.0.1:0", sdp, describe_headers, setup_headers).await
+}
+
+async fn fixture_on(
+    address: &str,
+    sdp: &str,
+    describe_headers: &str,
+    setup_headers: &str,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind(address).await.unwrap();
     let address = listener.local_addr().unwrap();
     let base = format!("rtsp://{address}");
     let sdp = sdp.replace("{AUTHORITY}", &address.to_string());
@@ -150,4 +159,38 @@ async fn accepts_protocol_relative_controls_on_the_connected_authority() {
     let base = url.strip_suffix("/entry").unwrap();
     assert!(requests[1].starts_with(&format!("SETUP {base}/camera/video RTSP/1.0\r\n")));
     assert!(requests[2].starts_with(&format!("PLAY {base}/camera/video RTSP/1.0\r\n")));
+}
+
+#[tokio::test]
+async fn ipv6_camera_authority_remains_bracketed_in_every_request() {
+    let (url, server) = fixture_on(
+        "[::1]:0",
+        "m=video 0 RTP/AVP 96\na=control:track?mode=live\n",
+        "Content-Base: {BASE}/camera/\r\n",
+        SETUP,
+    )
+    .await;
+    let session = Session::connect(&url).await;
+    if session.is_err() {
+        server.abort();
+        panic!("valid IPv6 camera URL rejected: {:?}", session.err());
+    }
+    let requests = server.await.unwrap();
+    let base = url.strip_suffix("/entry").unwrap();
+    assert!(requests[0].starts_with(&format!("DESCRIBE {url} RTSP/1.0\r\n")));
+    assert!(requests[1].starts_with(&format!("SETUP {base}/camera/track?mode=live RTSP/1.0\r\n")));
+    assert!(requests[2].starts_with(&format!("PLAY {base}/camera/track?mode=live RTSP/1.0\r\n")));
+}
+
+#[tokio::test]
+async fn source_fragment_is_rejected_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connect = Session::connect(&format!("rtsp://{address}/camera#fragment")).await;
+    assert!(connect.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
 }

@@ -52,7 +52,10 @@ The reader caps RTSP headers, SDP, and media packets, and the forwarding write
 has a two-second backpressure deadline. It reconnects to a lost camera with
 bounded delays. Camera URLs containing userinfo credentials are rejected so
 they cannot enter logs. Digest/Basic RTSP authentication, RTP decoding, and
-NVR-specific playback protocols are not implemented; the downstream mTLS peer
+NVR-specific playback protocols are not implemented. SDP aggregate/media controls
+and relative Content-Base/Content-Location references are resolved separately;
+video is selected when advertised. Framing and session headers cannot be
+ambiguous, and controls must stay on the configured camera origin. The downstream mTLS peer
 must understand the interleaved RTP packet framing. The local fixture tests
 exercise a synthetic RTSP server and downstream packet sink; no physical
 camera or NVR has been validated.

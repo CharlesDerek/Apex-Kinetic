@@ -31,3 +31,28 @@ permanently desynchronized the archive.
 RTP structure reference: https://www.rfc-editor.org/rfc/rfc3550.html (sections
 5.1 and 5.3.1). RTCP validation here checks envelopes only, not every report's
 semantic content or compound-session conformance.
+
+## RTSP session negotiation
+
+SDP session control and media control have different purposes. The client now
+selects the first video track when present (otherwise the first media track),
+uses its resolved URI for SETUP, and uses session-level aggregate control for
+PLAY when advertised. Without aggregate control it plays the selected track.
+Relative controls resolve against Content-Base, then Content-Location, then the
+DESCRIBE request URI. This fixes conventional `a=control:*` descriptions that
+previously attempted SETUP on an aggregate `/*` path and ignored the camera's
+advertised base. URI resolution uses the locked `url` crate.
+
+Session headers are case insensitive and framing/session headers must occur
+once. Content-Length must be a nonnegative decimal integer, and the negotiated
+interleaved channels must be exactly 0-1, not a prefix such as 0-10. Control URIs
+with credentials, whitespace, fragments, another scheme, or another host/port
+are rejected: cross-origin media needs separate connections that this one-track
+client does not implement. Relative URL resolution follows RFC 2326 Appendix C
+(https://www.rfc-editor.org/rfc/rfc2326.html#appendix-C).
+
+Four real loopback negotiation regressions inspect DESCRIBE/SETUP/PLAY requests
+and exercise aggregate descriptions, media selection, base/location resolution,
+case-insensitive session IDs, conflicting framing fields, channel mismatches,
+and unsupported control origins. All four fail against the prior client and
+pass with the corrected negotiation. Physical cameras remain unverified.

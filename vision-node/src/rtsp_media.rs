@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
+use url::Url;
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_SDP: usize = 64 * 1024;
@@ -74,8 +75,8 @@ impl Session {
             pending: Vec::new(),
         };
         let uri = format!("rtsp://{host}:{port}{path}");
-        let describe = session
-            .request(
+        let (describe, describe_headers) = session
+            .request_with_headers(
                 "DESCRIBE",
                 &uri,
                 1,
@@ -83,18 +84,7 @@ impl Session {
             )
             .await?;
         let sdp = String::from_utf8(describe).context("invalid_sdp")?;
-        let track = sdp
-            .lines()
-            .find_map(|line| line.strip_prefix("a=control:"))
-            .filter(|v| !v.is_empty())
-            .context("sdp_missing_track")?;
-        let track_uri = if track.starts_with("rtsp://") {
-            track.to_string()
-        } else if track.starts_with('/') {
-            format!("rtsp://{host}:{port}{track}")
-        } else {
-            format!("{uri}/{track}")
-        };
+        let (track_uri, play_uri) = control_uris(&uri, &describe_headers, &sdp)?;
         let (_, headers) = session
             .request_with_headers(
                 "SETUP",
@@ -103,32 +93,22 @@ impl Session {
                 &["Transport: RTP/AVP/TCP;unicast;interleaved=0-1".to_string()],
             )
             .await?;
-        if !headers.lines().any(|line| {
-            line.split_once(':').is_some_and(|(name, value)| {
-                name.eq_ignore_ascii_case("transport")
-                    && value.trim().starts_with("RTP/AVP/TCP;")
-                    && value.contains("interleaved=0-1")
-            })
-        }) {
-            bail!("rtsp_transport_mismatch");
-        }
-        let session_id = headers
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("Session:")
-                    .or_else(|| line.strip_prefix("session:"))
-            })
-            .and_then(|v| v.trim().split(';').next())
-            .filter(|v| !v.is_empty())
+        validate_transport(
+            single_header(&headers, "transport")?.context("rtsp_transport_mismatch")?,
+        )?;
+        let session_id = single_header(&headers, "session")?
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .context("rtsp_missing_session")?;
         if !session_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || b"$-_.+".contains(&b))
         {
             bail!("invalid_rtsp_session");
         }
         session
-            .request("PLAY", &uri, 3, &[format!("Session: {session_id}")])
+            .request("PLAY", &play_uri, 3, &[format!("Session: {session_id}")])
             .await?;
         Ok(session)
     }
@@ -195,21 +175,16 @@ impl Session {
         if code != "200" {
             bail!("rtsp_negotiation_failed");
         }
-        let response_cseq = lines.clone().find_map(|line| {
-            line.split_once(':')
-                .filter(|(k, _)| k.eq_ignore_ascii_case("cseq"))
-                .map(|(_, v)| v.trim().to_owned())
-        });
-        if response_cseq.as_deref() != Some(cseq.to_string().as_str()) {
+        if single_header(&headers, "cseq")? != Some(cseq.to_string().as_str()) {
             bail!("rtsp_cseq_mismatch");
         }
-        let content_len = lines
-            .find_map(|line| {
-                line.split_once(':')
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
+        let content_len = match single_header(&headers, "content-length")? {
+            None => 0,
+            Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
+                .parse::<usize>()
+                .context("invalid_rtsp_content_length")?,
+            Some(_) => bail!("invalid_rtsp_content_length"),
+        };
         if content_len > MAX_SDP {
             bail!("rtsp_body_too_large");
         }
@@ -272,6 +247,110 @@ impl Session {
     }
 }
 
+// Response fields are case insensitive, but duplicates cannot silently choose
+// different framing/session values at different parsing layers.
+fn single_header<'a>(headers: &'a str, name: &str) -> Result<Option<&'a str>> {
+    let mut result = None;
+    for line in headers.lines().skip(1).filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').context("invalid_rtsp_header")?;
+        if key.eq_ignore_ascii_case(name) {
+            if result.is_some() {
+                bail!("duplicate_rtsp_header");
+            }
+            result = Some(value.trim());
+        }
+    }
+    Ok(result)
+}
+
+fn validate_transport(value: &str) -> Result<()> {
+    let mut parts = value.split(';').map(str::trim);
+    if parts.next() != Some("RTP/AVP/TCP") {
+        bail!("rtsp_transport_mismatch");
+    }
+    let mut channels = None;
+    for part in parts {
+        if let Some((name, value)) = part.split_once('=') {
+            if name.eq_ignore_ascii_case("interleaved") && channels.replace(value).is_some() {
+                bail!("rtsp_transport_mismatch");
+            }
+        }
+    }
+    if channels != Some("0-1") {
+        bail!("rtsp_transport_mismatch");
+    }
+    Ok(())
+}
+
+fn control_uris(request_uri: &str, headers: &str, sdp: &str) -> Result<(String, String)> {
+    let request = Url::parse(request_uri).context("invalid_rtsp_url")?;
+    let resolve = |base: &Url, value: &str| -> Result<Url> {
+        if value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            bail!("invalid_rtsp_control_uri");
+        }
+        let uri = base
+            .join(if value == "*" { "" } else { value })
+            .context("invalid_rtsp_control_uri")?;
+        // This implementation owns one TCP connection; cross-origin SDP needs
+        // a separate authenticated session and is deliberately unsupported.
+        if uri.scheme() != "rtsp"
+            || !uri.username().is_empty()
+            || uri.password().is_some()
+            || uri.fragment().is_some()
+            || uri.host_str().map(str::to_ascii_lowercase)
+                != request.host_str().map(str::to_ascii_lowercase)
+            || uri.port().unwrap_or(554) != request.port().unwrap_or(554)
+        {
+            bail!("unsupported_rtsp_control_origin");
+        }
+        Ok(uri)
+    };
+    let base = match single_header(headers, "content-base")?
+        .or(single_header(headers, "content-location")?)
+    {
+        Some(value) => resolve(&request, value)?,
+        None => request.clone(),
+    };
+    let mut aggregate = None;
+    let mut media = Vec::new();
+    for line in sdp.lines() {
+        if let Some(description) = line.strip_prefix("m=") {
+            media.push((description.split_whitespace().next() == Some("video"), None));
+        } else if let Some(value) = line.strip_prefix("a=control:") {
+            if value.is_empty() {
+                bail!("sdp_missing_track");
+            }
+            let target = if let Some((_, control)) = media.last_mut() {
+                control
+            } else {
+                &mut aggregate
+            };
+            if target.replace(value).is_some() {
+                bail!("duplicate_sdp_control");
+            }
+        }
+    }
+    let aggregate_uri = aggregate.map(|value| resolve(&base, value)).transpose()?;
+    let selected = media
+        .iter()
+        .find(|(video, _)| *video)
+        .or_else(|| media.first());
+    let track = match selected {
+        Some((_, Some(value))) => resolve(&base, value)?,
+        Some((_, None)) if media.len() == 1 => {
+            aggregate_uri.clone().context("sdp_missing_track")?
+        }
+        // Preserve the minimal single-control SDP accepted by older versions.
+        None => aggregate_uri.clone().context("sdp_missing_track")?,
+        _ => bail!("sdp_missing_track"),
+    };
+    let play = aggregate_uri.unwrap_or_else(|| track.clone());
+    Ok((track.to_string(), play.to_string()))
+}
+
 fn parse_url(url: &str) -> Result<(String, u16, String)> {
     let rest = url.strip_prefix("rtsp://").context("invalid_rtsp_url")?;
     let (authority, path) = rest.split_once('/').context("rtsp_path_required")?;
@@ -287,7 +366,9 @@ fn parse_url(url: &str) -> Result<(String, u16, String)> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         || path.is_empty()
-        || path.contains(['\r', '\n'])
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         bail!("invalid_rtsp_url");
     }

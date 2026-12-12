@@ -2,6 +2,7 @@
 name = "apex_kinetic_vision_node"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 
 description = "Secure RTSP ingress worker for edge video delivery to an NVR."
 authors = ["Apex Kinetic"]

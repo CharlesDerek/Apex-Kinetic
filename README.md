@@ -72,6 +72,23 @@ RTSP playback server or an
 NVR decoder. Camera and NVR hardware validation remains outstanding.
 On Unix, the archive must be owner-only because it contains raw media.
 
+The receiver now holds an exclusive OS archive lock, checks the existing file
+against the configured size limit, and repairs only an incomplete final frame
+before appending. Complete malformed frames are preserved and rejected for
+inspection. Each ACK follows a file data sync (and directory sync on Unix);
+a blocked ACK expires after two seconds and releases the session. An ACK lost
+after persistence may cause a duplicate frame on replay; this is not exactly-once
+storage. Recovery scans the bounded archive once before the receiver starts listening, so large
+archives add startup work. File locking requires Rust 1.89 or newer.
+
+Ingress validates RTP CSRC, extension, and padding bounds using RFC 3550's
+structure, skips structurally valid interleaved RTCP control packets, and only
+counts actual RTP as media flow. Control-only traffic is bounded, a complete
+media frame must arrive within five seconds, and setup has a total fifteen-second
+deadline. These checks do not decode media or prove camera identity beyond the
+configured transport. See `docs/vision-recovery.md` for replay and failure tests.
+
+
 ## CI/CD and Infrastructure Tests
 
 The repository now includes a GitHub Actions pipeline in `.github/workflows/ci.yml` with three gates:

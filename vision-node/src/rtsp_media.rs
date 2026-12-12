@@ -55,6 +55,12 @@ pub async fn forward_one_with_ack<W: tokio::io::AsyncRead + tokio::io::AsyncWrit
 
 impl Session {
     pub async fn connect(url: &str) -> Result<Self> {
+        timeout(Duration::from_secs(15), Self::connect_inner(url))
+            .await
+            .context("camera_setup_timeout")?
+    }
+
+    async fn connect_inner(url: &str) -> Result<Self> {
         let (host, port, path) = parse_url(url)?;
         let stream = timeout(
             Duration::from_secs(5),
@@ -162,6 +168,9 @@ impl Session {
         .context("rtsp_write_failed")?;
         let header_end = loop {
             if let Some(pos) = self.pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                if pos + 4 > MAX_HEADER {
+                    bail!("rtsp_header_too_large");
+                }
                 break pos + 4;
             }
             if self.pending.len() >= MAX_HEADER {
@@ -229,24 +238,37 @@ impl Session {
     }
 
     pub async fn next_packet(&mut self) -> Result<Vec<u8>> {
-        while self.pending.len() < 4 {
-            self.read_more().await?;
+        // One deadline covers the entire frame and all interleaved control
+        // traffic. A trickling camera cannot reset the media watchdog per read.
+        timeout(Duration::from_secs(5), self.next_media_packet())
+            .await
+            .context("camera_media_timeout")?
+    }
+
+    async fn next_media_packet(&mut self) -> Result<Vec<u8>> {
+        for _ in 0..64 {
+            while self.pending.len() < 4 {
+                self.read_more().await?;
+            }
+            if self.pending[0] != b'$' || self.pending[1] > 1 {
+                bail!("malformed_interleaved_media");
+            }
+            let len = u16::from_be_bytes([self.pending[2], self.pending[3]]) as usize;
+            if !(4..=MAX_PACKET).contains(&len) {
+                bail!("invalid_interleaved_length");
+            }
+            while self.pending.len() < 4 + len {
+                self.read_more().await?;
+            }
+            let packet = self.pending.drain(..4 + len).collect::<Vec<_>>();
+            if packet[1] == 1 {
+                crate::rtp::validate_control(&packet[4..])?;
+                continue;
+            }
+            crate::rtp::validate(&packet[4..])?;
+            return Ok(packet);
         }
-        if self.pending[0] != b'$' {
-            bail!("malformed_interleaved_media");
-        }
-        let len = u16::from_be_bytes([self.pending[2], self.pending[3]]) as usize;
-        if !(12..=MAX_PACKET).contains(&len) {
-            bail!("invalid_rtp_length");
-        }
-        while self.pending.len() < 4 + len {
-            self.read_more().await?;
-        }
-        let packet = self.pending.drain(..4 + len).collect::<Vec<_>>();
-        if packet[1] > 1 || packet[4] >> 6 != 2 {
-            bail!("invalid_rtp_packet");
-        }
-        Ok(packet)
+        bail!("camera_control_limit")
     }
 }
 

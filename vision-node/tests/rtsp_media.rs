@@ -6,6 +6,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn camera_fixture(packet: Vec<u8>) -> String {
+    camera_fixture_with_delay(packet, None).await
+}
+
+async fn camera_fixture_with_delay(packet: Vec<u8>, delay: Option<std::time::Duration>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -25,7 +29,16 @@ async fn camera_fixture(packet: Vec<u8>) -> String {
             let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n{}", cseq + 1, response);
             stream.write_all(reply.as_bytes()).await.unwrap();
         }
-        stream.write_all(&packet).await.unwrap();
+        if let Some(delay) = delay {
+            for byte in packet {
+                if stream.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(delay).await;
+            }
+        } else {
+            stream.write_all(&packet).await.unwrap();
+        }
     });
     format!("rtsp://127.0.0.1:{}/stream", address.port())
 }
@@ -118,4 +131,46 @@ async fn credentials_are_refused_without_logging_url() {
         Err(error) => error,
     };
     assert_eq!(error.to_string(), "rtsp_credentials_unsupported");
+}
+
+#[tokio::test]
+async fn control_packets_do_not_count_as_media_and_structural_corruption_is_rejected() {
+    let rtp = vec![b'$', 0, 0, 12, 0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+    let control = vec![b'$', 1, 0, 8, 0x80, 201, 0, 1, 0, 0, 0, 1];
+    let mut mixed = control.clone();
+    mixed.extend_from_slice(&rtp);
+    let mut session = Session::connect(&camera_fixture(mixed).await)
+        .await
+        .unwrap();
+    assert_eq!(session.next_packet().await.unwrap(), rtp);
+
+    let mut session = Session::connect(&camera_fixture(control.repeat(65)).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_packet().await.unwrap_err().to_string(),
+        "camera_control_limit"
+    );
+
+    for flags in [0x81, 0x90, 0xa0] {
+        let mut malformed = rtp.clone();
+        malformed[4] = flags;
+        let mut session = Session::connect(&camera_fixture(malformed).await)
+            .await
+            .unwrap();
+        assert!(session.next_packet().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn trickling_camera_cannot_extend_the_frame_deadline() {
+    let packet = vec![b'$', 0, 0, 12, 0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+    let url = camera_fixture_with_delay(packet, Some(std::time::Duration::from_millis(700))).await;
+    let mut session = Session::connect(&url).await.unwrap();
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(7), session.next_packet()).await;
+    let error = result
+        .expect("trickle bypassed the whole-frame deadline")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "camera_media_timeout");
 }
